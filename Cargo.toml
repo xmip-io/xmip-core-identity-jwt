@@ -14,20 +14,18 @@ path = "src/lib.rs"
 # A Technology depends on its parent Capability, never the reverse
 # (repository-model.md). The token a property carries and the principal its
 # claims name are the capability's (identify::jwt, ADR-0044); the mechanism
-# is xmip-core's; the Message is the Foundation's, for the message layer this
-# mechanism also travels on.
+# is xmip-core's; the Stream is the Foundation's, whose content this
+# mechanism also travels in.
 identify = { workspace = true }
 # The token itself, read as the estate's one JOSE reads it (jose::jwt), the
 # same read the second gate verifies.
 jose = { workspace = true }
 xcore = { workspace = true }
-message = { workspace = true }
-# The names the transport writes on the arrival (context::property), and
-# the context a Message is built over.
+stream = { workspace = true }
+# The names the transport writes on the arrival (context::property).
 context = { workspace = true }
 
 [dev-dependencies]
-stream = { workspace = true }
 # The estate's base64url, to mint tokens as an issuer would.
 codec = { workspace = true }
 

@@ -44,9 +44,9 @@
 use context::property::HTTP_AUTHORIZATION;
 use identify::evidence;
 use identify::jwt;
-use identify::{IdentifyError, MessageIdentifier, Presented, StreamArrival, TransportIdentifier};
+use identify::{IdentifyError, Presented, StreamArrival, StreamIdentifier, TransportIdentifier};
 use jose::jwt::Token;
-use message::Message;
+use stream::Stream;
 use xcore::{Arriving, Mechanism};
 
 /// The media type of a section that is a token.
@@ -135,20 +135,17 @@ impl TransportIdentifier for Jwt {
     }
 }
 
-impl MessageIdentifier for Jwt {
+impl StreamIdentifier for Jwt {
     fn mechanism(&self) -> Mechanism {
         TransportIdentifier::mechanism(self)
     }
 
-    fn identify(&self, message: &Message) -> Result<Option<Presented>, IdentifyError> {
-        let Some(section) = message.sections().first() else {
-            return Ok(None);
-        };
-        let declared = section.stream.media_type() == Some(MEDIA_TYPE);
-        let Some(text) = identify::text(&section.stream)?.map(str::trim) else {
+    fn identify(&self, stream: &Stream) -> Result<Option<Presented>, IdentifyError> {
+        let declared = stream.media_type() == Some(MEDIA_TYPE);
+        let Some(text) = identify::text(stream)?.map(str::trim) else {
             return if declared {
                 Err(IdentifyError::new(
-                    "the application/jwt section is not text",
+                    "the application/jwt content is not text",
                 ))
             } else {
                 Ok(None)
@@ -157,7 +154,7 @@ impl MessageIdentifier for Jwt {
         if !jose::jws::is_compact(text) {
             return if declared {
                 Err(IdentifyError::new(
-                    "the application/jwt section is not a compact token",
+                    "the application/jwt content is not a compact token",
                 ))
             } else {
                 Ok(None)
@@ -170,10 +167,7 @@ impl MessageIdentifier for Jwt {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use context::MessageContext;
-    use message::{MessageSection, MessageTreatment};
-    use stream::Stream;
-    use xcore::{Established, Layer, MessageId, SectionId, StreamId};
+    use xcore::{Established, Layer, StreamId};
 
     fn token(claims: &str) -> String {
         format!(
@@ -188,22 +182,9 @@ mod tests {
         vec![(HTTP_AUTHORIZATION.to_string(), value.to_string())]
     }
 
-    fn message(bytes: &[u8], media_type: Option<&str>) -> Message {
-        Message::received(
-            MessageId::new(1),
-            vec![MessageSection {
-                section_id: SectionId::new(2),
-                name: None,
-                stream: Stream::new(
-                    StreamId::new(3),
-                    bytes.to_vec(),
-                    media_type.map(String::from),
-                ),
-                contract: None,
-            }],
-            MessageContext::new(),
-            MessageTreatment::default(),
-        )
+    fn content(bytes: &[u8], media_type: Option<&str>) -> Stream {
+        let media_type = media_type.map(xcore::Word::given);
+        Stream::new(StreamId::new(3), bytes.to_vec(), media_type)
     }
 
     #[test]
@@ -364,9 +345,9 @@ mod tests {
     fn a_section_that_is_a_token_is_read_on_the_message_layer() {
         let minted = token(r#"{"sub":"party-x"}"#);
 
-        let claim = MessageIdentifier::identify(
+        let claim = StreamIdentifier::identify(
             &Jwt::bearer(),
-            &message(minted.as_bytes(), Some(MEDIA_TYPE)),
+            &content(minted.as_bytes(), Some(MEDIA_TYPE)),
         )
         .expect("the token should be read")
         .expect("the token should carry a claim");
@@ -378,13 +359,13 @@ mod tests {
     #[test]
     fn content_that_is_not_a_token_presents_nothing_unless_it_said_it_was_one() {
         assert!(
-            MessageIdentifier::identify(&Jwt::bearer(), &message(b"<order/>", None))
+            StreamIdentifier::identify(&Jwt::bearer(), &content(b"<order/>", None))
                 .expect("the token should be read")
                 .is_none()
         );
 
         let failure =
-            MessageIdentifier::identify(&Jwt::bearer(), &message(b"<order/>", Some(MEDIA_TYPE)))
+            StreamIdentifier::identify(&Jwt::bearer(), &content(b"<order/>", Some(MEDIA_TYPE)))
                 .expect_err("a section declared a token and not one should be refused");
 
         assert!(failure.message.contains("not a compact token"), "{failure}");
