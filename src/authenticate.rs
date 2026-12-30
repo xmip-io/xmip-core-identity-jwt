@@ -1,0 +1,445 @@
+//! Authenticate by jwt: verifies a token's signature (HS256, RS256, ES256),
+//! expiry, issuer and audience.
+//!
+//! The first gate read the token's `sub` and presented it as the claim, with
+//! the token itself riding as the `jwt.token` proof. This gate checks that
+//! the token was signed by a key the node holds — a shared secret, an RSA or
+//! a P-256 public key, chosen by the `kid` the header names — that it
+//! carries an `exp` and sits inside its `nbf`/`exp` window with the
+//! configured leeway, that `iss` and `aud` are the ones the node expects,
+//! and that the subject is the value that was claimed. The issuer and the
+//! audience are required when the verifier is made, and the three checks
+//! are the capability's (`identity::authenticate::claims`), the ones `oidc`, `oauth2`
+//! and `saml` make too. A token without an `exp` is refused: it would prove
+//! for ever. The issuer, the audience and the leeway are the `issuer`,
+//! `audience` and `leeway` settings declared in [`settings`]; a Location
+//! that leaves out the issuer or the audience is refused when it is read.
+//! The algorithm is the header's and must be the named key's: `none` and an
+//! algorithm the key does not serve are refused. Offline throughout
+//! (ADR-0045): the keys are configuration, never fetched. The token, its
+//! keys and the check of its signature are the estate's one JOSE
+//! (`xmip-core-library-jose`). The same token inside a payload is `jws` and
+//! another gate's.
+
+pub mod settings;
+
+pub use settings::SETTINGS;
+
+use context::Verified;
+use identity::authenticate::claims::{self, Expected};
+use identity::authenticate::clock::Clock;
+use identity::authenticate::mechanism;
+use identity::authenticate::{AuthenticateError, Authenticator, Conclusion};
+use identity::identify::Presented;
+use identity::identify::evidence::{JWT_TOKEN, SCOPE};
+use jose::jwk::KeySet;
+use jose::jws::Algorithm;
+use jose::jwt::Token;
+use xcore::Mechanism;
+
+/// The jwt authenticator: the keys the node holds and what it expects of a
+/// token's claims. The keys are the library's (`jose::jwk`), the ones `oidc`
+/// holds too.
+#[derive(Debug)]
+pub struct Verifier {
+    keys: KeySet,
+    expected: Expected,
+    clock: Clock,
+}
+
+impl Verifier {
+    /// How far a clock may be off before `exp` and `nbf` bite.
+    #[must_use]
+    pub fn with_leeway(mut self, seconds: i64) -> Self {
+        self.clock = self.clock.forgiving(seconds);
+        self
+    }
+
+    /// Where the time comes from; the tests pin it.
+    #[must_use]
+    pub fn with_clock(mut self, clock: impl Fn() -> i64 + Send + Sync + 'static) -> Self {
+        self.clock = self.clock.reading(clock);
+        self
+    }
+
+    fn check_claims(&self, token: &Token, subject: &str) -> Result<(), AuthenticateError> {
+        claims::current(
+            "the token",
+            &self.clock,
+            token.not_before(),
+            ("exp", token.expiry()),
+        )?;
+        self.expected.issued("the token", token.issuer())?;
+        self.expected.addressed("the token", token.audience())?;
+        if token.subject() != Some(subject) {
+            return Err(AuthenticateError::new(
+                "the token's subject is not the claimed value",
+            ));
+        }
+
+        Ok(())
+    }
+}
+
+impl Authenticator for Verifier {
+    fn mechanism(&self) -> Mechanism {
+        mechanism::jwt()
+    }
+
+    fn verify(&self, presented: &Presented) -> Result<Verified, AuthenticateError> {
+        self.conclude(presented)
+            .map(|conclusion| conclusion.verified)
+    }
+
+    /// Proven, and the token's `scope` learned (RFC 9068 section 2.2.3): the
+    /// signature covers it, and until the signature held it was anyone's
+    /// word, so it is handed to the gate here and claimed nowhere.
+    fn conclude(&self, presented: &Presented) -> Result<Conclusion, AuthenticateError> {
+        let token = presented
+            .proof(JWT_TOKEN)
+            .ok_or_else(|| AuthenticateError::new(format!("no {JWT_TOKEN} proof was presented")))?;
+        let read = Token::read(token)?;
+
+        let named = read.jws.algorithm().unwrap_or_default();
+        let algorithm = Algorithm::named(named).ok_or_else(|| {
+            AuthenticateError::new(format!(
+                "the token's algorithm '{named}' is not one this node verifies"
+            ))
+        })?;
+        self.keys.verify(
+            algorithm,
+            read.jws.key_id(),
+            read.jws.signing_input.as_bytes(),
+            &read.jws.signature,
+        )?;
+        self.check_claims(&read, &presented.value)?;
+
+        let scopes = read.strings_claim("scope");
+        Ok(if scopes.is_empty() {
+            Conclusion::proven()
+        } else {
+            Conclusion::proven().learning(SCOPE, scopes.join(" "))
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jose::jwk::Key;
+    use p256::elliptic_curve::Generate as _;
+    use rsa::signature::{SignatureEncoding, Signer};
+
+    const NOW: i64 = 1_800_000_000;
+
+    fn mint(header: &str, claims: &str, sign: impl Fn(&[u8]) -> Vec<u8>) -> String {
+        let input = format!(
+            "{}.{}",
+            codec::base64::encode_url_unpadded(header.as_bytes()),
+            codec::base64::encode_url_unpadded(claims.as_bytes())
+        );
+        let signature = sign(input.as_bytes());
+        format!("{input}.{}", codec::base64::encode_url_unpadded(&signature))
+    }
+
+    fn hs256(secret: &[u8]) -> impl Fn(&[u8]) -> Vec<u8> {
+        let secret = secret.to_vec();
+        move |input| codec::digest::hmac_sha256(&secret, input).to_vec()
+    }
+
+    fn claims(expiry: i64) -> String {
+        format!(
+            r#"{{"sub":"party-x","iss":"https://issuer.example","aud":["xmip"],"exp":{expiry}}}"#
+        )
+    }
+
+    fn expected() -> Expected {
+        Expected::new("https://issuer.example", "xmip")
+            .expect("an issuer and an audience should make an expectation")
+    }
+
+    fn verifier() -> Verifier {
+        Verifier::new(
+            vec![Key::secret(Some("k1"), b"a-shared-secret")],
+            expected(),
+        )
+        .with_clock(|| NOW)
+    }
+
+    #[test]
+    fn a_token_without_an_expiry_is_refused_however_well_it_is_signed() {
+        let token = mint(
+            r#"{"alg":"HS256","kid":"k1"}"#,
+            r#"{"sub":"party-x","iss":"https://issuer.example","aud":"xmip"}"#,
+            hs256(b"a-shared-secret"),
+        );
+
+        let failure = verifier()
+            .verify(&presented(&token))
+            .expect_err("a token without an expiry should be refused");
+
+        assert!(failure.message.contains("carries no `exp`"), "{failure}");
+    }
+
+    #[test]
+    fn a_token_from_another_issuer_or_naming_none_is_refused() {
+        for claims in [
+            format!(r#"{{"sub":"party-x","iss":"https://else","aud":"xmip","exp":{NOW}0}}"#),
+            format!(r#"{{"sub":"party-x","aud":"xmip","exp":{NOW}0}}"#),
+        ] {
+            let token = mint(
+                r#"{"alg":"HS256","kid":"k1"}"#,
+                &claims,
+                hs256(b"a-shared-secret"),
+            );
+
+            let failure = verifier()
+                .verify(&presented(&token))
+                .expect_err("a token from another issuer or none should be refused");
+
+            assert!(failure.message.contains("issuer is not"), "{failure}");
+        }
+    }
+
+    #[test]
+    fn a_token_naming_no_audience_is_refused() {
+        let token = mint(
+            r#"{"alg":"HS256","kid":"k1"}"#,
+            &format!(
+                r#"{{"sub":"party-x","iss":"https://issuer.example","exp":{}}}"#,
+                NOW + 300
+            ),
+            hs256(b"a-shared-secret"),
+        );
+
+        let failure = verifier()
+            .verify(&presented(&token))
+            .expect_err("a token naming no audience should be refused");
+
+        assert_eq!(failure.message, "the token's audience does not name 'xmip'");
+    }
+
+    #[test]
+    fn a_token_before_its_not_before_is_refused_and_the_leeway_forgives_a_little() {
+        let token = mint(
+            r#"{"alg":"HS256","kid":"k1"}"#,
+            &claims(NOW + 600).replacen('{', &format!(r#"{{"nbf":{},"#, NOW + 120), 1),
+            hs256(b"a-shared-secret"),
+        );
+
+        let early = verifier()
+            .verify(&presented(&token))
+            .expect_err("a token before its not-before should be refused");
+        let forgiven = verifier().with_leeway(180).verify(&presented(&token));
+
+        assert!(early.message.contains("not valid before"), "{early}");
+        assert_eq!(
+            forgiven.expect("a token within the leeway should be proven"),
+            Verified::Proven
+        );
+    }
+
+    #[test]
+    fn a_token_signed_with_an_algorithm_its_key_does_not_serve_is_refused() {
+        // The classic confusion: an RS256 key's public half used as an HS256
+        // secret. The key named serves one algorithm and no other.
+        let token = mint(
+            r#"{"alg":"RS256","kid":"k1"}"#,
+            &claims(NOW + 300),
+            hs256(b"a-shared-secret"),
+        );
+
+        let failure = verifier()
+            .verify(&presented(&token))
+            .expect_err("the token should be refused");
+
+        assert_eq!(
+            failure.message,
+            "the key 'k1' serves HS256 and the token is signed RS256"
+        );
+    }
+
+    fn presented(token: &str) -> Presented {
+        Presented::passed(mechanism::jwt(), "party-x").with_proof(JWT_TOKEN, token)
+    }
+
+    #[test]
+    fn a_token_signed_with_the_shared_secret_verifies_to_proven() {
+        let token = mint(
+            r#"{"alg":"HS256","kid":"k1"}"#,
+            &claims(NOW + 300),
+            hs256(b"a-shared-secret"),
+        );
+
+        let verified = verifier()
+            .verify(&presented(&token))
+            .expect("the token should be proven");
+
+        assert_eq!(verified, Verified::Proven);
+    }
+
+    #[test]
+    fn a_proven_token_hands_the_gate_its_scopes_and_one_without_any_hands_none() {
+        let scoped = claims(NOW + 300).replacen('{', r#"{"scope":"orders:read orders:write","#, 1);
+        let token = mint(
+            r#"{"alg":"HS256","kid":"k1"}"#,
+            &scoped,
+            hs256(b"a-shared-secret"),
+        );
+        let conclusion = verifier()
+            .conclude(&presented(&token))
+            .expect("the token should be proven");
+        assert_eq!(conclusion.learned(SCOPE), Some("orders:read orders:write"));
+
+        let bare = mint(
+            r#"{"alg":"HS256","kid":"k1"}"#,
+            &claims(NOW + 300),
+            hs256(b"a-shared-secret"),
+        );
+        let conclusion = verifier()
+            .conclude(&presented(&bare))
+            .expect("the token should be proven");
+        assert_eq!(conclusion.learned, [] as [(String, String); 0]);
+    }
+
+    #[test]
+    fn a_token_signed_with_another_secret_is_refused_for_its_signature() {
+        let token = mint(
+            r#"{"alg":"HS256","kid":"k1"}"#,
+            &claims(NOW + 300),
+            hs256(b"another-secret"),
+        );
+
+        let failure = verifier()
+            .verify(&presented(&token))
+            .expect_err("the token should be refused");
+
+        assert!(failure.message.contains("signature does not verify"));
+    }
+
+    #[test]
+    fn an_expired_token_is_refused_by_its_expiry() {
+        let token = mint(
+            r#"{"alg":"HS256","kid":"k1"}"#,
+            &claims(NOW - 300),
+            hs256(b"a-shared-secret"),
+        );
+
+        let failure = verifier()
+            .verify(&presented(&token))
+            .expect_err("the token should be refused");
+
+        assert!(failure.message.contains("expired"));
+    }
+
+    #[test]
+    fn a_token_for_another_audience_is_refused() {
+        let token = mint(
+            r#"{"alg":"HS256","kid":"k1"}"#,
+            &format!(
+                r#"{{"sub":"party-x","iss":"https://issuer.example","aud":"other","exp":{}}}"#,
+                NOW + 300
+            ),
+            hs256(b"a-shared-secret"),
+        );
+
+        let failure = verifier()
+            .verify(&presented(&token))
+            .expect_err("the token should be refused");
+
+        assert!(failure.message.contains("audience"));
+    }
+
+    #[test]
+    fn a_token_whose_subject_is_not_the_claimed_value_is_refused() {
+        let token = mint(
+            r#"{"alg":"HS256","kid":"k1"}"#,
+            &claims(NOW + 300),
+            hs256(b"a-shared-secret"),
+        );
+        let claim =
+            Presented::passed(mechanism::jwt(), "someone-else").with_proof(JWT_TOKEN, token);
+
+        let failure = verifier()
+            .verify(&claim)
+            .expect_err("the token should be refused");
+
+        assert!(failure.message.contains("subject"));
+    }
+
+    #[test]
+    fn a_claim_without_the_token_proof_names_what_is_missing() {
+        let failure = verifier()
+            .verify(&Presented::passed(mechanism::jwt(), "party-x"))
+            .expect_err("the token should be refused");
+
+        assert!(failure.message.contains("jwt.token"));
+    }
+
+    #[test]
+    fn an_unsigned_token_is_refused_by_its_algorithm() {
+        let token = mint(r#"{"alg":"none"}"#, &claims(NOW + 300), |_| Vec::new());
+
+        let failure = verifier()
+            .verify(&presented(&token))
+            .expect_err("the token should be refused");
+
+        assert!(failure.message.contains("'none'"));
+    }
+
+    #[test]
+    fn an_rs256_token_verifies_with_the_rsa_public_key() {
+        let private = rsa::PrivateKey::new(&mut rand::rngs::SysRng, 2048)
+            .expect("an RSA key should generate");
+        let public = rsa::PublicKey::from(&private);
+        let signer = rsa::pkcs1v15::SigningKey::<rsa::sha2::Sha256>::new(private);
+        let token = mint(r#"{"alg":"RS256"}"#, &claims(NOW + 300), |input| {
+            signer.sign(input).to_vec()
+        });
+        let pem = rsa::pkcs8::EncodePublicKey::to_public_key_pem(
+            &public,
+            rsa::pkcs8::LineEnding::default(),
+        )
+        .expect("the public key should encode as PEM");
+        let key = Key::rsa_pem(None, &pem).expect("the RSA public key should read");
+        let verifier = Verifier::new(vec![key], expected()).with_clock(|| NOW);
+
+        assert_eq!(
+            verifier
+                .verify(&presented(&token))
+                .expect("the token should be proven"),
+            Verified::Proven
+        );
+    }
+
+    #[test]
+    fn an_es256_token_verifies_with_the_p256_public_key() {
+        let signing = p256::ecdsa::SigningKey::generate();
+        let public = p256::PublicKey::from(signing.verifying_key());
+        let token = mint(
+            r#"{"alg":"ES256","kid":"e1"}"#,
+            &claims(NOW + 300),
+            |input| {
+                let signature: p256::ecdsa::Signature = signing.sign(input);
+                signature.to_vec()
+            },
+        );
+        let pem = p256::pkcs8::EncodePublicKey::to_public_key_pem(
+            &public,
+            p256::pkcs8::LineEnding::default(),
+        )
+        .expect("the public key should encode as PEM");
+        let verifier = Verifier::new(
+            vec![Key::p256_pem(Some("e1"), &pem).expect("the P-256 public key should read")],
+            expected(),
+        )
+        .with_clock(|| NOW);
+
+        assert_eq!(
+            verifier
+                .verify(&presented(&token))
+                .expect("the token should be proven"),
+            Verified::Proven
+        );
+    }
+}

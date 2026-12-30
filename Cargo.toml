@@ -1,10 +1,10 @@
 [package]
-name = "xmip-core-identify-jwt"
+name = "xmip-core-identity-jwt"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-repository = "https://github.com/xmip-io/xmip-core-identify-jwt"
-description = "Identify by jwt: reads a bearer token's subject, unverified, from the connection or from the content, with the token riding as proof for the second gate. A xmip-core-identify technology."
+repository = "https://github.com/xmip-io/xmip-core-identity-jwt"
+description = "Identity by JWT: reads a bearer token's subject, and verifies its signature (HS256, RS256, ES256), expiry, issuer and audience. A xmip-core-identity technology."
 publish.workspace = true
 
 [lib]
@@ -13,21 +13,40 @@ path = "src/lib.rs"
 [dependencies]
 # A Technology depends on its parent Capability, never the reverse
 # (repository-model.md). The token a property carries and the principal its
-# claims name are the capability's (identify::jwt, ADR-0044); the mechanism
+# claims name are the capability's (identity::identify::jwt, ADR-0044); the mechanism
 # is xmip-core's; the Stream is the Foundation's, whose content this
 # mechanism also travels in.
-identify = { workspace = true }
+# A Technology depends on its parent Capability, never the reverse
+# (repository-model.md): authenticate for the trait, the clock and the
+# claims checks, identify for Presented, context for Verified, xcore for the
+# mechanism catalog.
+identity = { workspace = true }
 # The token itself, read as the estate's one JOSE reads it (jose::jwt), the
 # same read the second gate verifies.
 jose = { workspace = true }
 xcore = { workspace = true }
-stream = { workspace = true }
+stream = { workspace = true, optional = true }
 # The names the transport writes on the arrival (context::property).
 context = { workspace = true }
+
+# Each act of this technology is a feature, so a build links the ones it uses.
+[features]
+default = ["identify", "authenticate"]
+identify = ["dep:stream"]
+authenticate = ["jose/key"]
 
 [dev-dependencies]
 # The estate's base64url, to mint tokens as an issuer would.
 codec = { workspace = true }
+# The tests mint tokens: rand to generate the RSA key, the three algorithms
+# to sign with as an issuer would — HS256 by the estate's HMAC, RS256 and
+# ES256 by implementations other than the one that verifies — and the
+# estate's base64url to encode them. RS256 is rsa's PKCS #1 v1.5, its
+# `pkcs1v15` feature; rsa draws from rand_core 0.10, the generation rand
+# 0.10 is on. p256 draws its own key.
+rand = "0.10"
+rsa = { version = "0.10", features = ["pkcs1v15"] }
+p256 = { version = "0.14", features = ["ecdsa", "pem", "getrandom"] }
 
 [lints]
 workspace = true
