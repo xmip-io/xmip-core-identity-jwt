@@ -44,7 +44,7 @@ use identity::identify::{
 };
 use jose::jwt::Token;
 use stream::Stream;
-use xcore::{Arriving, Mechanism};
+use xcore::Mechanism;
 
 /// The media type of a section that is a token.
 pub const MEDIA_TYPE: &str = "application/jwt";
@@ -119,16 +119,11 @@ impl TransportIdentifier for Jwt {
     }
 
     fn identify(&self, arrival: &StreamArrival<'_>) -> Result<Option<Presented>, IdentifyError> {
-        if arrival.arriving() != Arriving::Pushed {
-            return Ok(None);
-        }
-        match arrival
-            .property(&self.property)
+        arrival
+            .pushed(&self.property)
             .and_then(|raw| self.token(raw))
-        {
-            Some(token) => self.present(token).map(Some),
-            None => Ok(None),
-        }
+            .map(|token| self.present(token))
+            .transpose()
     }
 }
 
@@ -164,7 +159,7 @@ impl StreamIdentifier for Jwt {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use xcore::{Established, Layer, StreamId};
+    use xcore::{Arriving, Established, Layer, StreamId};
 
     fn token(claims: &str) -> String {
         format!(
