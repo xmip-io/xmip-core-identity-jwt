@@ -43,7 +43,7 @@ use identity::identify::{
     IdentifyError, Presented, StreamArrival, TransportIdentifier, XmipStreamIdentifier,
 };
 use jose::jwt::Token;
-use stream::XmipStream;
+use stream::BaseStream;
 use xcore::Mechanism;
 
 /// The media type of a section that is a token.
@@ -132,7 +132,7 @@ impl XmipStreamIdentifier for Jwt {
         TransportIdentifier::mechanism(self)
     }
 
-    fn identify(&self, stream: &XmipStream) -> Result<Option<Presented>, IdentifyError> {
+    fn identify(&self, stream: &BaseStream) -> Result<Option<Presented>, IdentifyError> {
         let declared = stream.media_type() == Some(MEDIA_TYPE);
         let Some(text) = identity::identify::text(stream)?.map(str::trim) else {
             return if declared {
@@ -159,6 +159,7 @@ impl XmipStreamIdentifier for Jwt {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use stream::XmipStream;
     use xcore::{Arriving, Established, Layer, XmipStreamId};
 
     fn token(claims: &str) -> String {
