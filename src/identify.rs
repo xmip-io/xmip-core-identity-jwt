@@ -40,10 +40,10 @@ use context::property::HTTP_AUTHORIZATION;
 use identity::identify::evidence;
 use identity::identify::jwt;
 use identity::identify::{
-    IdentifyError, Presented, StreamArrival, StreamIdentifier, TransportIdentifier,
+    IdentifyError, Presented, StreamArrival, TransportIdentifier, XmipStreamIdentifier,
 };
 use jose::jwt::Token;
-use stream::Stream;
+use stream::XmipStream;
 use xcore::Mechanism;
 
 /// The media type of a section that is a token.
@@ -127,12 +127,12 @@ impl TransportIdentifier for Jwt {
     }
 }
 
-impl StreamIdentifier for Jwt {
+impl XmipStreamIdentifier for Jwt {
     fn mechanism(&self) -> Mechanism {
         TransportIdentifier::mechanism(self)
     }
 
-    fn identify(&self, stream: &Stream) -> Result<Option<Presented>, IdentifyError> {
+    fn identify(&self, stream: &XmipStream) -> Result<Option<Presented>, IdentifyError> {
         let declared = stream.media_type() == Some(MEDIA_TYPE);
         let Some(text) = identity::identify::text(stream)?.map(str::trim) else {
             return if declared {
@@ -159,7 +159,7 @@ impl StreamIdentifier for Jwt {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use xcore::{Arriving, Established, Layer, StreamId};
+    use xcore::{Arriving, Established, Layer, XmipStreamId};
 
     fn token(claims: &str) -> String {
         format!(
@@ -174,9 +174,9 @@ mod tests {
         vec![(HTTP_AUTHORIZATION.to_string(), value.to_string())]
     }
 
-    fn content(bytes: &[u8], media_type: Option<&str>) -> Stream {
+    fn content(bytes: &[u8], media_type: Option<&str>) -> XmipStream {
         let media_type = media_type.map(xcore::Word::given);
-        Stream::new(StreamId::new(3), bytes.to_vec(), media_type)
+        XmipStream::new(XmipStreamId::new(3), bytes.to_vec(), media_type)
     }
 
     #[test]
@@ -337,7 +337,7 @@ mod tests {
     fn a_section_that_is_a_token_is_read_on_the_message_layer() {
         let minted = token(r#"{"sub":"party-x"}"#);
 
-        let claim = StreamIdentifier::identify(
+        let claim = XmipStreamIdentifier::identify(
             &Jwt::bearer(),
             &content(minted.as_bytes(), Some(MEDIA_TYPE)),
         )
@@ -351,13 +351,13 @@ mod tests {
     #[test]
     fn content_that_is_not_a_token_presents_nothing_unless_it_said_it_was_one() {
         assert!(
-            StreamIdentifier::identify(&Jwt::bearer(), &content(b"<order/>", None))
+            XmipStreamIdentifier::identify(&Jwt::bearer(), &content(b"<order/>", None))
                 .expect("the token should be read")
                 .is_none()
         );
 
         let failure =
-            StreamIdentifier::identify(&Jwt::bearer(), &content(b"<order/>", Some(MEDIA_TYPE)))
+            XmipStreamIdentifier::identify(&Jwt::bearer(), &content(b"<order/>", Some(MEDIA_TYPE)))
                 .expect_err("a section declared a token and not one should be refused");
 
         assert!(failure.message.contains("not a compact token"), "{failure}");
